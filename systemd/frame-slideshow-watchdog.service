@@ -1,0 +1,10 @@
+[Unit]
+Description=Ensure Samsung Frame art slideshow is armed and rotating
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/frame-hermes.env
+Type=oneshot
+ExecStart=%h/bin/frame-slideshow-watchdog
+TimeoutStartSec=180

@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""frame-slideshow-watchdog: keep the Frame TV art slideshow actually rotating.
+
+Tizen resets Art Mode slideshow playback to "off" after a full standby, and the
+shuffled mode has a pointer bug; so run this every ~15 min during the day:
+
+  * if the TV is in Art Mode and the slideshow is off/empty -> re-arm it
+  * if the slideshow claims to run but the displayed image has not changed for
+    STUCK_AFTER seconds -> re-arm (kicks the frozen pointer)
+  * if the TV is showing live TV (not Art Mode) -> leave it alone
+
+Usage: frame-slideshow-watchdog [--force]   (--force always re-arms)
+"""
+import json, os, sys, time, datetime, logging, warnings
+
+warnings.filterwarnings("ignore")
+from samsungtvws import SamsungTVWS
+
+HOST = os.environ.get('FRAME_HOST', 'XXX.XXX.X.X')
+MAC = os.environ.get('FRAME_MAC', 'AA:BB:CC:DD:EE:FF')
+TOKEN = os.path.expanduser(os.environ.get('FRAME_TOKEN_FILE', '~/.config/samsungtvws/token.txt'))
+CATEGORY = "MY-C0002"
+DURATION = 60
+STUCK_AFTER = 70 * 60  # seconds without an image change before re-arming
+
+STATE = os.path.expanduser("~/.local/state/frame-slideshow-state.json")
+LOG = os.path.expanduser("~/.local/state/frame-slideshow-watchdog.log")
+os.makedirs(os.path.dirname(LOG), exist_ok=True)
+logging.basicConfig(filename=LOG, level=logging.INFO,
+                    format="%(asctime)s %(message)s")
+
+
+def log(m):
+    print(m)
+    logging.info(m)
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def arm(art, dur=DURATION):
+    art.set_slideshow_status(duration=dur, type=False, category_id=CATEGORY)
+
+
+def main():
+    force = "--force" in sys.argv
+    st = load_state()
+    try:
+        tv = SamsungTVWS(host=HOST, port=8002, token_file=TOKEN, timeout=20)
+        art = tv.art()
+        if art.get_artmode() != "on":
+            log("skip: not in art mode (TV showing live content or off)")
+            return 0
+        cur = art.get_current().get("content_id")
+        ss = art.get_slideshow_status()
+        value = str(ss.get("value") or "").lower()
+        shown = ss.get("current_content_id") or cur
+    except Exception as e:
+        log(f"skip: TV unreachable ({e})")
+        return 0
+
+    dur = int(value) if value.isdigit() and int(value) > 0 else DURATION
+    stuck_threshold = (dur + max(5, int(dur * 0.2))) * 60
+
+    now = time.time()
+    last_change = st.get("last_change")
+    last_id = st.get("last_id")
+    if last_id != shown or not last_change:
+        st = {"last_id": shown, "last_change": now}
+        save_state(st)
+        last_change = now
+
+    age = now - float(last_change)
+    if force:
+        reason = "forced"
+    elif value in ("off", "0", "", "none"):
+        reason = "slideshow was off"
+    elif age > stuck_threshold:
+        reason = f"stuck on {shown} for {int(age/60)} min"
+    else:
+        reason = None
+
+    if not reason:
+        log(f"ok: {shown}, slideshow {value}m, changed {int(age/60)} min ago")
+        return 0
+
+    try:
+        arm(art, dur=dur)
+        time.sleep(2)
+        ss = art.get_slideshow_status()
+        now_id = ss.get("current_content_id") or art.get_current().get("content_id")
+        save_state({"last_id": now_id, "last_change": time.time()})
+        log(f"re-armed ({reason}) -> {now_id}, {ss.get('value')}m/{ss.get('type')}")
+        return 0
+    except Exception as e:
+        log(f"FAILED to re-arm ({reason}): {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

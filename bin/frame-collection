@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+import sys
+import json
+import time
+import os
+import random
+import glob
+from samsungtvws import SamsungTVWS
+ART_DIR = os.path.expanduser(os.environ.get('FRAME_ART_DIR', '~/Pictures/frame-art'))
+
+TV_HOST = os.environ.get('FRAME_HOST', 'XXX.XXX.X.X')
+TOKEN_FILE = os.path.expanduser(os.environ.get('FRAME_TOKEN_FILE', '~/.config/samsungtvws/token.txt'))
+MAPPING_FILE = os.path.join(ART_DIR, 'captioned_uploaded.json')
+BASE_IMAGE_DIR = os.path.join(ART_DIR, 'captioned')
+
+COLLECTIONS = {
+    'otherworldly': [
+        '01-bioluminescent-canyon.jpg',
+        '02-floating-citadel.jpg',
+        '03-solarium-desert.jpg',
+        '04-subterranean-temple.jpg',
+        '05-nebula-peaks.jpg',
+    ],
+    'vangogh': [
+        '01-wheat-field-with-cypresses.jpg',
+        '02-irises.jpg',
+        '03-sunflowers.jpg',
+        '04-the-flowering-orchard.jpg',
+        '05-oleanders.jpg',
+        '06-roses.jpg',
+        '07-cypresses.jpg',
+        '08-olive-trees.jpg',
+        '09-women-picking-olives.jpg',
+        '10-self-portrait-with-a-straw-hat.jpg',
+        '11-l-arl-sienne.jpg',
+        '12-la-berceuse.jpg',
+        '13-bouquet-of-flowers-in-a-vase.jpg',
+        '14-first-steps-after-millet.jpg',
+        '15-the-bedroom.jpg',
+        '16-self-portrait.jpg',
+        '17-the-poet-s-garden.jpg',
+        '18-terrace-and-observation-deck-at-the-moul.jpg',
+        '19-fishing-in-spring-the-pont-de-clichy.jpg',
+        '20-the-drinkers.jpg',
+        '21-the-starry-night.jpg',
+        '22-caf-terrace-at-night.jpg',
+        '23-sunflowers.jpg',
+        '24-almond-blossom.jpg',
+        '25-starry-night-over-the-rh-ne.jpg',
+        '26-the-bedroom.jpg',
+    ],
+    'masters': [
+        'botticelli-birth-of-venus-4k.jpg',
+        'bruegel-hunters-in-snow-4k.jpg',
+        'canaletto-venice-4k.jpg',
+        'caravaggio-calling-matthew-4k.jpg',
+        'constable-hay-wain-4k.jpg',
+        'creation-adam-4k.jpg',
+        'davinci-mona-lisa-4k.jpg',
+        'friedrich-wanderer-4k.jpg',
+        'hiroshige-sudden-shower-4k.jpg',
+        'hokusai-great-wave-4k.jpg',
+        'hokusai-red-fuji-4k.jpg',
+        'hopper-nighthawks-4k.jpg',
+        'klimt-the-kiss-4k.jpg',
+        'monet-water-lilies-4k.jpg',
+        'munch-the-scream-4k.jpg',
+        'primavera-4k.jpg',
+        'rembrandt-night-watch-4k.jpg',
+        'sargent-carnation-lily-4k.jpg',
+        'seurat-grande-jatte-4k.jpg',
+        'turner-fighting-temeraire-4k.jpg',
+        'vermeer-pearl-4k.jpg',
+        'vermeer-view-of-delft-4k.jpg',
+    ]
+}
+
+# AI-generated collections live in their own dirs (not captioned/)
+AIART_DIRS = [
+    os.path.join(ART_DIR, 'otherworldly'),
+    os.path.join(ART_DIR, 'otherworldly-physics'),
+]
+COLLECTIONS['aiart'] = sorted(
+    os.path.basename(p) for d in AIART_DIRS for p in glob.glob(os.path.join(d, '*.jpg'))
+)
+COLLECTION_DIRS = {'aiart': AIART_DIRS}
+
+
+def resolve_path(col, fname):
+    for d in COLLECTION_DIRS.get(col, [BASE_IMAGE_DIR]):
+        p = os.path.join(d, fname)
+        if os.path.exists(p):
+            return p
+    return os.path.join(COLLECTION_DIRS.get(col, [BASE_IMAGE_DIR])[0], fname)
+
+
+def get_mapping():
+    if os.path.exists(MAPPING_FILE):
+        with open(MAPPING_FILE, 'r') as f:
+            return json.load(f)
+    return {}
+
+def save_mapping(mapping):
+    with open(MAPPING_FILE, 'w') as f:
+        json.dump(mapping, f, indent=2)
+
+def show_help():
+    print("Usage: frame-collection <command> [args]")
+    print("\nCollections: masters (22 works), vangogh (26 works), otherworldly (5 works), aiart (75 AI-generated scenes), all")
+    print("\nCommands:")
+    print("  select <collection> [index|random]  Display artwork (default: random)")
+    print("  random [collection]                 Pick and display random artwork (default: masters)")
+    print("  list                                List collections, TV storage status, and current display")
+    print("  slideshow [duration_min|off]        Configure TV slideshow (default: 60m shuffle)")
+    print("  isolate <collection>                Purge other collections so TV slideshow rotates ONLY this collection")
+    print("  purge <collection>                  Remove a collection from TV storage")
+    print("  restore <collection|all>            Upload a collection from workstation back to TV storage")
+    print("  purge-otherworldly                  (legacy alias) Purge otherworldly")
+    print("  restore-otherworldly                (legacy alias) Restore otherworldly")
+
+def main():
+    if len(sys.argv) < 2:
+        show_help()
+        sys.exit(0)
+
+    cmd = sys.argv[1].lower()
+    mapping = get_mapping()
+
+    tv = SamsungTVWS(host=TV_HOST, port=8002, token_file=TOKEN_FILE, timeout=20)
+    art = tv.art()
+
+    try:
+        if cmd == 'list':
+            curr = art.get_current()
+            cid = curr.get('content_id') if isinstance(curr, dict) else None
+            try:
+                ss = art.get_slideshow_status()
+                ss_info = f"Slideshow: {ss.get('type') or 'off'} ({ss.get('value')}m)"
+            except Exception:
+                ss_info = "Slideshow: unknown"
+            print(f"Current TV Display: {cid} | {ss_info}")
+
+            try:
+                av = art.available()
+                tv_cids = {a.get('content_id') for a in av if isinstance(a, dict)}
+            except Exception:
+                tv_cids = set(mapping.values())
+
+            for cname, files in COLLECTIONS.items():
+                print(f"\n[{cname.upper()}] ({len(files)} items):")
+                for f in files:
+                    assigned = mapping.get(f)
+                    if assigned and assigned in tv_cids:
+                        status = assigned
+                    elif assigned:
+                        status = f"{assigned} (purged/offline)"
+                    else:
+                        status = "not uploaded"
+                    marker = " <-- CURRENT" if assigned == cid else ""
+                    print(f"  {f:45} -> {status}{marker}")
+
+        elif cmd in ('select', 'random', 'next'):
+            if cmd in ('random', 'next'):
+                col = sys.argv[2].lower() if len(sys.argv) > 2 else 'all'
+                pick_mode = 'random'
+            else:
+                col = sys.argv[2].lower() if len(sys.argv) > 2 else 'masters'
+                pick_mode = sys.argv[3].lower() if len(sys.argv) > 3 else 'random'
+
+            if col not in COLLECTIONS and col != 'all':
+                print(f"Unknown collection '{col}'. Choices: masters, vangogh, otherworldly, all")
+                sys.exit(1)
+
+            target_files = []
+            if col == 'all':
+                for files in COLLECTIONS.values():
+                    target_files.extend(files)
+            else:
+                target_files = COLLECTIONS[col]
+
+            curr = art.get_current()
+            curr_cid = curr.get('content_id') if isinstance(curr, dict) else None
+
+            if pick_mode == 'random':
+                candidates = [f for f in target_files if mapping.get(f) and mapping.get(f) != curr_cid]
+                if not candidates:
+                    candidates = [f for f in target_files if mapping.get(f)]
+                if not candidates:
+                    print(f"Error: No uploaded artworks found in '{col}'. Run 'frame-collection restore {col}' first.")
+                    sys.exit(1)
+                chosen_file = random.choice(candidates)
+                idx = target_files.index(chosen_file)
+            else:
+                try:
+                    idx = int(pick_mode)
+                except ValueError:
+                    print(f"Invalid index '{pick_mode}'. Use an integer or 'random'.")
+                    sys.exit(1)
+                idx = max(0, min(idx, len(target_files) - 1))
+                chosen_file = target_files[idx]
+
+            cid = mapping.get(chosen_file)
+            if not cid:
+                print(f"Error: {chosen_file} has no content ID mapped. Run restore first.")
+                sys.exit(1)
+
+            # Get current slideshow status
+            try:
+                ss_before = art.get_slideshow_status()
+            except Exception:
+                ss_before = {}
+            curr_val = ss_before.get('value', '15')
+            was_active = curr_val not in ('off', '0', None, '')
+            try:
+                dur = int(curr_val) if was_active else 15
+            except (ValueError, TypeError):
+                dur = 15
+            is_shuffle = False  # Firmware bug: shuffleslideshow causes TV to boomerang/freeze
+            cat = ss_before.get('category_id') or 'MY-C0002'
+
+            print(f"Selecting {col} [{idx}]: {chosen_file} ({cid})...")
+            art.select_image(cid)
+
+            # Re-arm slideshow with 15m default (or active duration) so manual selection doesn't freeze rotation
+            try:
+                art.set_slideshow_status(duration=dur, type=False, category_id=cat)
+                print(f"Slideshow active: {dur}m (sequential)")
+            except Exception as e:
+                print(f"Note: Could not re-arm slideshow: {e}")
+
+            print("Done.")
+
+        elif cmd == 'slideshow':
+            val = sys.argv[2].lower() if len(sys.argv) > 2 else '15'
+            if val in ('off', '0'):
+                res = art.set_slideshow_status(duration=0, type=False, category_id='MY-C0002')
+                print(f"Slideshow disabled: {res}")
+            else:
+                try:
+                    dur = int(val)
+                except ValueError:
+                    dur = 15
+                res = art.set_slideshow_status(duration=dur, type=False, category_id='MY-C0002')
+                print(f"Sequential slideshow started ({dur}m): {res}")
+
+        elif cmd == 'purge':
+            col = sys.argv[2].lower() if len(sys.argv) > 2 else None
+            if col not in COLLECTIONS:
+                print(f"Must specify a valid collection to purge. Choices: {', '.join(COLLECTIONS.keys())}")
+                sys.exit(1)
+            cids_to_del = [mapping[f] for f in COLLECTIONS[col] if f in mapping]
+            print(f"Purging {len(cids_to_del)} items from collection '{col}' on TV...")
+            res = art.delete_list(cids_to_del)
+            print(f"Purge result: {res}")
+
+        elif cmd == 'purge-otherworldly':
+            cids_to_del = [mapping[f] for f in COLLECTIONS['otherworldly'] if f in mapping]
+            print(f"Deleting AI otherworldly scenes from TV: {cids_to_del}")
+            res = art.delete_list(cids_to_del)
+            print(f"Purge result: {res}")
+
+        elif cmd in ('restore', 'restore-otherworldly'):
+            col = 'otherworldly' if cmd == 'restore-otherworldly' else (sys.argv[2].lower() if len(sys.argv) > 2 else 'all')
+            if col != 'all' and col not in COLLECTIONS:
+                print(f"Unknown collection '{col}'. Choices: {', '.join(COLLECTIONS.keys())}, all")
+                sys.exit(1)
+
+            target_cols = COLLECTIONS.keys() if col == 'all' else [col]
+            try:
+                av = art.available()
+                tv_cids = {a.get('content_id') for a in av if isinstance(a, dict)}
+            except Exception:
+                tv_cids = set(mapping.values())
+            for c in target_cols:
+                print(f"Restoring collection '{c}' ({len(COLLECTIONS[c])} items)...")
+                for f in COLLECTIONS[c]:
+                    if mapping.get(f) in tv_cids:
+                        print(f"  Skip {f} (already on TV as {mapping[f]})")
+                        continue
+                    path = resolve_path(c, f)
+                    if not os.path.exists(path):
+                        print(f"  Warning: {path} not found locally, skipping")
+                        continue
+                    with open(path, 'rb') as fp:
+                        data = fp.read()
+                    for attempt in range(1, 4):
+                        try:
+                            res = art.upload(data, file_type='JPEG', matte='none')
+                            cid = res if isinstance(res, str) else res.get('content_id')
+                            mapping[f] = cid
+                            save_mapping(mapping)
+                            tv_cids.add(cid)
+                            print(f"  Uploaded {f} -> {cid}")
+                            break
+                        except Exception as e:
+                            print(f"  Retry {attempt}/3 {f}: {type(e).__name__}: {e}")
+                            time.sleep(2)
+                            try:
+                                art.close()
+                            except Exception:
+                                pass
+                            tv = SamsungTVWS(host=TV_HOST, port=8002, token_file=TOKEN_FILE, timeout=20)
+                            art = tv.art()
+                    else:
+                        print(f"  FAILED {f}")
+                    time.sleep(0.5)
+            save_mapping(mapping)
+            print("Restoration complete.")
+
+        elif cmd == 'isolate':
+            col = sys.argv[2].lower() if len(sys.argv) > 2 else 'masters'
+            if col not in COLLECTIONS:
+                print(f"Unknown collection '{col}'. Choices: {', '.join(COLLECTIONS.keys())}")
+                sys.exit(1)
+
+            other_cids = []
+            for cname, files in COLLECTIONS.items():
+                if cname != col:
+                    for f in files:
+                        if f in mapping:
+                            other_cids.append(mapping[f])
+
+            print(f"Isolating '{col}' on TV: purging {len(other_cids)} artworks from other collections...")
+            if other_cids:
+                res = art.delete_list(other_cids)
+                print(f"Purge result: {res}")
+
+            # Pick a random image from the isolated collection
+            candidates = [f for f in COLLECTIONS[col] if f in mapping]
+            if candidates:
+                chosen = random.choice(candidates)
+                cid = mapping[chosen]
+                print(f"Selecting random artwork from '{col}': {chosen} ({cid})...")
+                art.select_image(cid)
+
+            # Start shuffled slideshow across the isolated collection
+            print("Enabling shuffled slideshow (60m) for isolated collection...")
+            art.set_slideshow_status(duration=60, type=True, category_id='MY-C0002')
+            print(f"Isolation complete: TV slideshow is now playing ONLY '{col}' in randomized order.")
+
+        else:
+            show_help()
+
+    finally:
+        art.close()
+
+if __name__ == '__main__':
+    main()

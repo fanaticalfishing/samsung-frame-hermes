@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""samsung-frame-power: Samsung The Frame day/evening/night schedule.
+
+  06:00-19:00  day      Art Mode on, brightness 5, colour temp 0
+  19:00-22:00  evening  Art Mode on, brightness 3, colour temp +3 (warmer)
+  22:00-06:00  night    screen off (network standby, wakes via WoL)
+
+Usage: samsung-frame-power enforce|on|off|evening|day|status
+'enforce' picks the mode from the current local time (FRAME_TZ) (safe to run repeatedly).
+"""
+import sys, time, datetime, zoneinfo, logging, warnings, os
+warnings.filterwarnings('ignore')
+from samsungtvws import SamsungTVWS
+from wakeonlan import send_magic_packet
+
+HOST = os.environ.get('FRAME_HOST', 'XXX.XXX.X.X')
+MAC = os.environ.get('FRAME_MAC', 'AA:BB:CC:DD:EE:FF')
+TOKEN = os.path.expanduser(os.environ.get('FRAME_TOKEN_FILE', '~/.config/samsungtvws/token.txt'))
+TZ = zoneinfo.ZoneInfo(os.environ.get('FRAME_TZ', 'America/Guatemala'))
+DAY = dict(brightness=5, color=0)
+EVENING = dict(brightness=3, color=3)
+MOTION_TIMER = '30'
+LOG = os.path.expanduser('~/.local/state/samsung-frame-power.log')
+os.makedirs(os.path.dirname(LOG), exist_ok=True)
+logging.basicConfig(filename=LOG, level=logging.INFO, format='%(asctime)s %(message)s')
+def log(m): print(m); logging.info(m)
+
+def tv(): return SamsungTVWS(host=HOST, port=8002, token_file=TOKEN, timeout=20)
+
+def power_state():
+    try: return tv().rest_device_info()['device'].get('PowerState', '?')
+    except Exception: return 'unreachable'
+
+def wanted():
+    h = datetime.datetime.now(TZ).hour
+    return 'off' if (h >= 22 or h < 6) else 'evening' if h >= 19 else 'day'
+
+WOKE = False
+
+def art_alive():
+    """True if the TV's art API answers (i.e. it is not fully off at network level)."""
+    try:
+        tv().art().get_artmode(); return True
+    except Exception:
+        return False
+
+def awake():
+    """Art Mode reports PowerState='standby', so 'on' alone is not a wake test."""
+    return power_state() == 'on' or art_alive()
+
+def turn_on():
+    """Wake the TV. A cold overnight standby can take minutes; keep trying for 5 min."""
+    global WOKE
+    if power_state() in ('standby', 'unreachable') and not art_alive():
+        WOKE = True
+    for i in range(60):
+        if awake(): return True
+        WOKE = True
+        send_magic_packet(MAC); send_magic_packet(MAC, ip_address=HOST)
+        time.sleep(5)
+    return awake()
+
+def set_look(look):
+    for i in range(3):
+        try:
+            a = tv().art()
+            # Force Art Mode on for a dark screen, but never interrupt someone watching TV.
+            if a.get_artmode() != 'on' and power_state() != 'on':
+                a.set_artmode('on'); time.sleep(3)
+            a.set_brightness(look['brightness']); a.set_color_temperature(look['color'])
+            a.set_motion_timer(MOTION_TIMER)
+            if a.get_artmode() == 'on':
+                try:
+                    ss = a.get_slideshow_status()
+                    if str(ss.get('value') or '').lower() in ('off', '0', '', 'none'):
+                        a.set_slideshow_status(duration=60, type=False, category_id='MY-C0002')
+                        log('re-armed slideshow (60m sequential)')
+                except Exception as e:
+                    log(f'slideshow check: {e}')
+            return True
+        except Exception as e: log(f'retry look: {e}'); time.sleep(5)
+    return False
+
+def watching_tv():
+    """True if the TV is on but showing live TV/apps (not Art Mode) -- don't yank it off."""
+    try: return tv().art().get_artmode() != 'on'
+    except Exception: return False
+
+def screen_on():
+    """True if the panel is actually lit: live TV/apps ('on') or Art Mode."""
+    if power_state() == 'on': return True
+    try: return tv().art().get_artmode() == 'on'
+    except Exception: return False
+
+def turn_off():
+    # Recent Frame firmware: a single held KEY_POWER only toggles Art<->TV.
+    # Repeated Press every 100 ms for ~4 s (like a held physical remote) = full off.
+    # (home-assistant/core #156635, PR #190890)
+    from samsungtvws.remote import SendRemoteKey
+    for i in range(3):
+        if not screen_on(): return True
+        try:
+            r = SamsungTVWS(host=HOST, port=8002, token_file=TOKEN, timeout=20, key_press_delay=0)
+            r.open()
+            for _ in range(40):
+                r.send_command(SendRemoteKey.press('KEY_POWER'), key_press_delay=0); time.sleep(0.1)
+            r.send_command(SendRemoteKey.release('KEY_POWER'), key_press_delay=0); r.close()
+        except Exception as e: log(f'retry off: {e}')
+        time.sleep(20)
+    return not screen_on()
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else 'enforce'
+    if cmd == 'status':
+        print('power:', power_state(), '| schedule wants:', wanted()); return
+    mode = wanted() if cmd == 'enforce' else {'on': 'day'}.get(cmd, cmd)
+    if mode == 'off':
+        if cmd == 'enforce' and power_state() == 'on' and watching_tv():
+            log('enforce -> off: skipped, someone is watching TV (will retry next run)'); return
+        ok = turn_off()
+    else:
+        ok = turn_on() and set_look(DAY if mode == 'day' else EVENING)
+    log(f'{cmd} -> {mode}: {"OK" if ok else "FAILED"} (power={power_state()})')
+    sys.exit(0 if ok else 1)
+
+main()

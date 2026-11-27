@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the Frame TV slideshow every 15 min during the day
+
+[Timer]
+OnCalendar=*-*-* 06..21:00/15:00 America/Guatemala
+Persistent=false
+
+[Install]
+WantedBy=timers.target

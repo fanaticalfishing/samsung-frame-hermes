@@ -1,0 +1,8 @@
+[Unit]
+Description=Samsung Frame TV day/evening/night schedule
+Wants=network-online.target
+[Service]
+EnvironmentFile=%h/.config/frame-hermes.env
+Type=oneshot
+ExecStart=%h/bin/samsung-frame-power enforce
+TimeoutStartSec=600

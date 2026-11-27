@@ -1,0 +1,4 @@
+samsungtvws[async]>=2.6
+wakeonlan
+Pillow
+requests

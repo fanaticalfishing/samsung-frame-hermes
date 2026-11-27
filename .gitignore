@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+token.txt
+*.env
+!frame-hermes.env.example
+*.log
+*.jpg
+*.png
